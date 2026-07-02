@@ -61,12 +61,71 @@ struct CommandPaletteView: View {
     @Binding var isPresented: Bool
     var backgroundColor: Color = Color(nsColor: .windowBackgroundColor)
     var options: [CommandOption]
+
+    /// Optional on-device AI provider. When set, prefixing the query with ">" switches the
+    /// palette into "ask" mode, where the natural-language query is sent to the provider
+    /// and the returned commands are shown. `nil` disables ask mode.
+    var aiProvider: ((String) async -> [CommandOption])? = nil
+
+    /// Optional on-device shell-command generator. When set, prefixing the query with "$"
+    /// asks the model to write a shell command that is inserted at the prompt (not run).
+    /// `nil` disables this mode.
+    var shellProvider: ((String) async -> [CommandOption])? = nil
+
     @State private var rawQuery = ""
     @State private var selectedIndex: UInt?
     @State private var hoveredOptionID: UUID?
 
+    /// Results and in-flight state for AI "ask" mode.
+    @State private var aiOptions: [CommandOption] = []
+    @State private var isAsking = false
+    @State private var aiTask: Task<Void, Never>?
+
     var query: String {
         rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The AI provider selected by the query's leading character, if any:
+    /// ">" routes to `aiProvider` (run a Ghostty command), "$" to `shellProvider`
+    /// (generate a shell command). `nil` when not in an AI mode.
+    var activeProvider: ((String) async -> [CommandOption])? {
+        if query.hasPrefix(">") { return aiProvider }
+        if query.hasPrefix("$") { return shellProvider }
+        return nil
+    }
+
+    /// True when the query is routed to an AI provider.
+    var isAskMode: Bool {
+        activeProvider != nil
+    }
+
+    /// The natural-language portion of an ask-mode query (everything after the prefix).
+    var askQuery: String {
+        String(query.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Placeholder text for the query field, hinting at any available AI modes.
+    var placeholderText: String {
+        switch (aiProvider != nil, shellProvider != nil) {
+        case (true, true): return "Execute a command…  (> ask AI · $ shell command)"
+        case (true, false): return "Execute a command…  (type > to ask AI)"
+        case (false, true): return "Execute a command…  (type $ for a shell command)"
+        case (false, false): return "Execute a command…"
+        }
+    }
+
+    /// The options actually shown to the user: AI results in ask mode, otherwise the
+    /// normal filtered command list.
+    var visibleOptions: [CommandOption] {
+        guard isAskMode else { return filteredOptions }
+        if isAsking && aiOptions.isEmpty {
+            return [CommandOption(
+                title: "Asking Apple Intelligence…",
+                leadingIcon: "sparkles",
+                emphasis: true
+            ) {}]
+        }
+        return aiOptions
     }
 
     // The options that we should show, taking into account any filtering from
@@ -93,10 +152,10 @@ struct CommandPaletteView: View {
 
     var selectedOption: CommandOption? {
         guard let selectedIndex else { return nil }
-        return if selectedIndex < filteredOptions.count {
-            filteredOptions[Int(selectedIndex)]
+        return if selectedIndex < visibleOptions.count {
+            visibleOptions[Int(selectedIndex)]
         } else {
-            filteredOptions.last
+            visibleOptions.last
         }
     }
 
@@ -108,7 +167,10 @@ struct CommandPaletteView: View {
         }
 
         VStack(alignment: .leading, spacing: 0) {
-            CommandPaletteQuery(query: $rawQuery) { event in
+            CommandPaletteQuery(
+                query: $rawQuery,
+                placeholder: placeholderText
+            ) { event in
                 switch event {
                 case .exit:
                     isPresented = false
@@ -118,16 +180,16 @@ struct CommandPaletteView: View {
                     selectedOption?.action()
 
                 case .move(.up):
-                    if filteredOptions.isEmpty { break }
-                    let current = selectedIndex ?? UInt(filteredOptions.count)
+                    if visibleOptions.isEmpty { break }
+                    let current = selectedIndex ?? UInt(visibleOptions.count)
                     selectedIndex = (current == 0)
-                        ? UInt(filteredOptions.count - 1)
+                        ? UInt(visibleOptions.count - 1)
                         : current - 1
 
                 case .move(.down):
-                    if filteredOptions.isEmpty { break }
+                    if visibleOptions.isEmpty { break }
                     let current = selectedIndex ?? UInt.max
-                    selectedIndex = (current >= UInt(filteredOptions.count - 1))
+                    selectedIndex = (current >= UInt(visibleOptions.count - 1))
                         ? 0
                         : current + 1
 
@@ -149,13 +211,15 @@ struct CommandPaletteView: View {
                         self.selectedIndex = nil
                     }
                 }
+
+                scheduleAISuggestions()
             }
 
             Divider()
 
             CommandTable(
-                options: filteredOptions,
-                query: query,
+                options: visibleOptions,
+                query: isAskMode ? "" : query,
                 selectedIndex: $selectedIndex,
                 hoveredOptionID: $hoveredOptionID) { option in
                     isPresented = false
@@ -187,7 +251,47 @@ struct CommandPaletteView: View {
                 // there will be a delay before the next use.
                 // To keep behavior the same as before, we reset it.
                 rawQuery = ""
+
+                // Tear down any in-flight or stale AI state.
+                aiTask?.cancel()
+                aiTask = nil
+                aiOptions = []
+                isAsking = false
             }
+        }
+    }
+
+    /// Debounces the query and asks the on-device model for matching commands. Cancels any
+    /// in-flight request on each keystroke so only the latest query runs.
+    private func scheduleAISuggestions() {
+        aiTask?.cancel()
+
+        guard let provider = activeProvider else {
+            aiOptions = []
+            isAsking = false
+            return
+        }
+
+        let ask = askQuery
+        guard !ask.isEmpty else {
+            aiOptions = []
+            isAsking = false
+            return
+        }
+
+        isAsking = true
+        aiTask = Task { @MainActor in
+            // Debounce: inference is far slower than substring filtering, so wait for a
+            // pause in typing before spending a model call.
+            try? await Task.sleep(for: .milliseconds(400))
+            if Task.isCancelled { return }
+
+            let results = await provider(ask)
+            if Task.isCancelled { return }
+
+            aiOptions = results
+            isAsking = false
+            selectedIndex = results.isEmpty ? nil : 0
         }
     }
 
@@ -221,11 +325,17 @@ struct CommandPaletteView: View {
 /// The text field for building the query for the command palette.
 private struct CommandPaletteQuery: View {
     @Binding var query: String
+    var placeholder: String = "Execute a command…"
     var onEvent: ((KeyboardEvent) -> Void)?
     @FocusState private var isTextFieldFocused: Bool
 
-    init(query: Binding<String>, onEvent: ((KeyboardEvent) -> Void)? = nil) {
+    init(
+        query: Binding<String>,
+        placeholder: String = "Execute a command…",
+        onEvent: ((KeyboardEvent) -> Void)? = nil
+    ) {
         _query = query
+        self.placeholder = placeholder
         self.onEvent = onEvent
     }
 
@@ -255,7 +365,7 @@ private struct CommandPaletteQuery: View {
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
 
-            TextField("Execute a command…", text: $query)
+            TextField(placeholder, text: $query)
                 .padding()
                 .font(.system(size: 20, weight: .light))
                 .frame(height: 48)

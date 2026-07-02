@@ -18,6 +18,9 @@ struct TerminalCommandPaletteView: View {
     /// The callback when an action is submitted.
     var onAction: ((String) -> Void)
 
+    /// On-device model used to turn natural-language queries into commands (macOS 26+).
+    @StateObject private var ai = CommandPaletteAI()
+
     var body: some View {
         ZStack {
             if isPresented {
@@ -31,7 +34,9 @@ struct TerminalCommandPaletteView: View {
                         CommandPaletteView(
                             isPresented: $isPresented,
                             backgroundColor: ghosttyConfig.backgroundColor,
-                            options: commandOptions
+                            options: commandOptions,
+                            aiProvider: aiProvider,
+                            shellProvider: shellProvider
                         )
                         .zIndex(1) // Ensure it's on top
 
@@ -78,6 +83,75 @@ struct TerminalCommandPaletteView: View {
             return false
         })
         return options
+    }
+
+    /// An async provider that maps a natural-language query to command palette options
+    /// using the on-device model. Returns `nil` (disabling the "ask" mode entirely) when
+    /// Apple Intelligence isn't available on this machine.
+    private var aiProvider: ((String) async -> [CommandOption])? {
+        guard case .available = CommandPaletteAI.availability else { return nil }
+
+        // Capture the values the closure needs so it doesn't retain the whole view.
+        let candidates = (NSApp.delegate as? AppDelegate)?
+            .ghostty.config.commandPaletteEntries
+            .filter(\.isSupported) ?? []
+        guard !candidates.isEmpty else { return nil }
+        let onAction = self.onAction
+        let ai = self.ai
+
+        return { query in
+            let matches = await ai.suggest(query: query, candidates: candidates)
+            return matches.map { command in
+                CommandOption(
+                    title: command.title,
+                    description: command.description,
+                    leadingIcon: "sparkles",
+                    badge: "AI",
+                    emphasis: true
+                ) {
+                    onAction(command.action)
+                }
+            }
+        }
+    }
+
+    /// An async provider that generates a shell command from a natural-language query and,
+    /// when selected, inserts it at the prompt (via `sendText`) WITHOUT running it — the user
+    /// reviews and presses Enter. Returns `nil` (disabling the "$" mode) when the on-device
+    /// model isn't available.
+    private var shellProvider: ((String) async -> [CommandOption])? {
+        guard case .available = CommandPaletteAI.availability else { return nil }
+
+        let ai = self.ai
+        let surfaceView = self.surfaceView
+
+        // Build the environment context so the model generates commands that fit this machine.
+        // Best-effort: the shell inside the surface may differ from the login $SHELL.
+        let shell = (ProcessInfo.processInfo.environment["SHELL"] as NSString?)?
+            .lastPathComponent ?? "zsh"
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let os = "macOS \(version.majorVersion).\(version.minorVersion)"
+        let context = CommandPaletteAI.ShellContext(
+            shell: shell,
+            os: os,
+            cwd: surfaceView.pwd)
+
+        return { query in
+            guard let suggestion = await ai.generateShellCommand(query: query, context: context) else {
+                return []
+            }
+            return [CommandOption(
+                title: suggestion.command,
+                subtitle: suggestion.explanation,
+                leadingIcon: "apple.terminal",
+                badge: "AI",
+                emphasis: true
+            ) {
+                // Insert the command for review. Deliberately no trailing newline: the user
+                // decides whether to run it.
+                surfaceView.surfaceModel?.sendText(suggestion.command)
+            }]
+        }
     }
 
     /// Commands for installing or canceling available updates.
